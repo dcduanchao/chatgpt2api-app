@@ -782,8 +782,91 @@ class ApplyImagePreferences:
 
 # Apply CORS outside the request wrappers so preflight and error responses
 # are handled consistently. Bearer authentication remains unchanged.
+def public_image_origin():
+    raw = os.environ.get("CHATGPT2API_PUBLIC_BASE_URL", "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username or parsed.password or parsed.query or parsed.fragment
+                or parsed.path.rstrip("/") not in ("", "/v1")):
+            return ""
+        return parsed.scheme + "://" + parsed.netloc
+    except ValueError:
+        return ""
+
+
+class PublicImageUrls:
+    """Rewrite generated local image URLs only; keep upstream history unchanged."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        origin = public_image_origin()
+        if (not origin or scope.get("type") != "http" or scope.get("method") != "POST"
+                or scope.get("path") not in ("/v1/images/generations", "/v1/images/edits")):
+            return await self.app(scope, receive, send)
+        start = None
+        chunks = []
+        size = 0
+        limit = 64 * 1024 * 1024
+
+        async def rewrite_send(message):
+            nonlocal start, size
+            if message["type"] == "http.response.start":
+                headers = dict(message.get("headers", []))
+                content_type = headers.get(b"content-type", b"").lower()
+                if 200 <= message.get("status", 0) < 300 and b"application/json" in content_type and not headers.get(b"content-encoding"):
+                    start = message
+                    return
+            elif message["type"] == "http.response.body" and start is not None:
+                chunk = message.get("body", b"")
+                size += len(chunk)
+                if size > limit:
+                    await send(start)
+                    start = None
+                    for previous in chunks:
+                        await send({"type": "http.response.body", "body": previous, "more_body": True})
+                    chunks.clear()
+                    await send(message)
+                    return
+                chunks.append(chunk)
+                if message.get("more_body", False):
+                    return
+                raw = b"".join(chunks)
+                output = raw
+                try:
+                    payload = json.loads(raw)
+                    changed = False
+                    for item in payload.get("data", []):
+                        if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+                            continue
+                        parsed = urlsplit(item["url"])
+                        if (parsed.path.startswith("/images/") and not parsed.username and not parsed.password
+                                and (not parsed.netloc or parsed.hostname in ("127.0.0.1", "localhost", "::1"))):
+                            item["url"] = origin + parsed.path
+                            if parsed.query:
+                                item["url"] += "?" + parsed.query
+                            changed = True
+                    if changed:
+                        output = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                except (ValueError, TypeError, AttributeError):
+                    pass
+                if output != raw:
+                    start = dict(start, headers=[(k, v) for k, v in start.get("headers", []) if k.lower() not in (b"content-length", b"etag", b"content-md5")] + [(b"content-length", str(len(output)).encode())])
+                await send(start)
+                start = None
+                chunks.clear()
+                await send(dict(message, body=output))
+                return
+            await send(message)
+
+        await self.app(scope, receive, rewrite_send)
+
+
 app = CORSMiddleware(
-    RecordApiRequests(ApplyImagePreferences(upstream_app)),
+    PublicImageUrls(RecordApiRequests(ApplyImagePreferences(upstream_app))),
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
