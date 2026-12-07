@@ -269,6 +269,10 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
     const [folderBusy,setFolderBusy]=usePanelState('folderBusy',false);
     const [folderNote,setFolderNote]=usePanelState('folderNote','');
     const [folderInfo,setFolderInfo]=usePanelState('folderInfo',{dir:'',count:0});
+    const [gallery,setGallery]=useState({items:[],total:0,page:1,pageCount:1,loading:false,error:''});
+    const [galleryPreview,setGalleryPreview]=useState(null);
+    const [galleryBusy,setGalleryBusy]=useState(false);
+    const galleryRevision=useRef(0),previewRevision=useRef(0);
     const [frameIndex,setFrameIndex]=useState(0);
     const [userKeys,setUserKeys]=usePanelState('userKeys',[]);
     const [userKeysLoaded,setUserKeysLoaded]=usePanelState('userKeysLoaded',false);
@@ -638,7 +642,7 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
       else if(tab==='settings'){void loadProxy();void loadAccountRecovery();}
       else if(tab==='api')void loadUserKeys({silent:userKeysLoaded});
       else if(tab==='advanced')void refreshPools({silent:poolsLoaded});
-      else if(tab==='image'){void loadImagesFolder();void loadImagePreferences();void loadImageModels();void loadGifCapability();}
+      else if(tab==='image'){void loadGallery();void loadImagesFolder();void loadImagePreferences();void loadImageModels();void loadGifCapability();}
     },[tab]);
     function copyWithFeedback(text, id){
       copyToClipboard(text, ()=>{
@@ -1003,6 +1007,53 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
         const task=await submitTask(animatedGif?'gif':'image',{model:imageModel,prompt:pr,n:1,response_format:'b64_json',...(animatedGif?{size:'auto',output_format:'gif',frame_count:Number(gifFrameCount),frame_duration_ms:Number(gifFrameDuration)}:{resolution:imageTier}),...(images.length?{images}:{})});
         setImageResult({loading:true,taskId:task.id,status:task.status,url:'',error:'',format:animatedGif?'gif':'png'});
       }catch(e){setImageResult({loading:false,url:'',error:imageFailureText(shortError(e))})}
+    }
+    async function loadGallery(page=1){
+      const revision=++galleryRevision.current;
+      setGallery(x=>({...x,loading:true,error:''}));
+      try{
+        const data=await upstream('/local/gallery?page='+page,{timeoutMs:15000});
+        if(revision===galleryRevision.current)setGallery({...data,loading:false,error:''});
+      }catch(e){if(revision===galleryRevision.current)setGallery(x=>({...x,loading:false,error:shortError(e)}))}
+    }
+    async function previewGalleryImage(item){
+      const revision=++previewRevision.current;
+      setGalleryPreview({item,loading:true,url:'',error:''});
+      try{
+        const data=await upstream('/local/gallery/file',{method:'POST',body:{id:item.id},timeoutMs:30000});
+        if(!/^image\/(png|jpeg|webp|gif)$/.test(data.mimeType)||!data.b64_json)throw Error('图片内容不可用');
+        if(revision===previewRevision.current)setGalleryPreview({item,loading:false,url:'data:'+data.mimeType+';base64,'+data.b64_json,error:''});
+      }catch(e){if(revision===previewRevision.current)setGalleryPreview({item,loading:false,url:'',error:shortError(e)})}
+    }
+    function closeGalleryPreview(){++previewRevision.current;setGalleryPreview(null)}
+    async function deleteGalleryImage(item){
+      if(galleryBusy||!globalThis.confirm('确定永久删除图片 '+item.name+'？此操作不可撤销。'))return;
+      setGalleryBusy(true);
+      try{
+        await upstream('/local/gallery/file',{method:'DELETE',body:{id:item.id}});
+        if(galleryPreview?.item.id===item.id)closeGalleryPreview();
+        await loadGallery(gallery.page);
+        void loadImagesFolder();
+      }catch(e){setGallery(x=>({...x,error:'删除失败：'+shortError(e)}))}
+      finally{setGalleryBusy(false)}
+    }
+    function renderGallery(){
+      return h('section',{style:{marginTop:16}},
+        h('div',{className:'c2a-formrow'},h('strong',null,'历史图片 · '+gallery.total+' 张'),h(Btn,{onClick:()=>loadGallery(gallery.page),disabled:gallery.loading||galleryBusy},'刷新图片')),
+        gallery.error?h('p',{className:'c2a-alert',role:'alert'},gallery.error):null,
+        gallery.items.length?h('div',{style:{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(190px,1fr))',gap:10,marginTop:10}},...gallery.items.map(item=>h('div',{key:item.id,style:{border:'1px solid currentColor',borderRadius:8,padding:10,minWidth:0}},
+          h('div',{title:item.relative,style:{overflowWrap:'anywhere',fontSize:12}},item.name),
+          h('p',{className:'c2a-help'},new Date(item.modifiedAt).toLocaleString()+' · '+Math.ceil(item.size/1024)+' KB'),
+          h('div',{className:'c2a-formrow'},h(Btn,{onClick:()=>previewGalleryImage(item),disabled:galleryBusy},'预览'),h(Btn,{danger:true,disabled:galleryBusy,onClick:()=>deleteGalleryImage(item)},'删除'))
+        ))):h('p',{className:'c2a-help'},gallery.loading?'正在加载历史图片…':'暂无历史图片'),
+        h('div',{className:'c2a-formrow'},h(Btn,{disabled:gallery.loading||galleryBusy||gallery.page<=1,onClick:()=>loadGallery(gallery.page-1)},'上一页'),h('span',null,gallery.page+' / '+gallery.pageCount),h(Btn,{disabled:gallery.loading||galleryBusy||gallery.page>=gallery.pageCount,onClick:()=>loadGallery(gallery.page+1)},'下一页')),
+        galleryPreview?h('div',{className:'c2a-result',style:{marginTop:12}},
+          h('div',{className:'c2a-formrow'},h('strong',{style:{overflowWrap:'anywhere'}},galleryPreview.item.name),h(Btn,{onClick:closeGalleryPreview},'关闭预览')),
+          galleryPreview.loading?h('p',null,'正在读取图片…'):null,
+          galleryPreview.error?h('p',{className:'c2a-alert'},galleryPreview.error):null,
+          galleryPreview.url?h(React.Fragment,null,h('img',{src:galleryPreview.url,alt:galleryPreview.item.name,style:{maxWidth:'100%',maxHeight:'70vh',objectFit:'contain'}}),h('a',{className:'c2a-download',href:galleryPreview.url,download:galleryPreview.item.name},'下载原图')):null
+        ):null
+      )
     }
     async function loadImagesFolder(){
       try{
@@ -1425,6 +1476,7 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
                 h('code',{className:'c2a-code',style:{flex:1,minWidth:0,margin:0,padding:'10px 12px',fontSize:'11px',whiteSpace:'pre-wrap',wordBreak:'break-all'}},folderInfo.dir),
                 h(Btn,{cls:copiedId==='folder-path'?'copied':'',onClick:()=>copyWithFeedback(folderInfo.dir,'folder-path'),title:'复制完整文件夹地址'},copiedId==='folder-path'?'✓ 已复制':'复制地址')
               ):null,
+              renderGallery(),
               h('p',{className:'c2a-help'},'成功后图片会自动按 年/月/日 保存在本机后端数据目录；如果系统没有弹出文件管理器，直接复制上面的地址粘贴到资源管理器/访达即可。')
             ),
             h(Card,{title:'生成结果'},
