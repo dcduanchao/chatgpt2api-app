@@ -6,12 +6,16 @@ export function takeLoginToken(location, history) {
   return token;
 }
 
+let managementToken = '';
+export function setManagementToken(value) { managementToken = value || ''; }
+export function managementHeaders() { return managementToken ? {Authorization: 'Bearer ' + managementToken} : {}; }
+
 export async function api(path, {method = 'GET', body, fetcher = globalThis.fetch} = {}) {
   const response = await fetcher(path, {
     method,
     credentials: 'same-origin',
     cache: 'no-store',
-    headers: {'Content-Type': 'application/json'},
+    headers: {'Content-Type': 'application/json', ...managementHeaders()},
     ...(body === undefined ? {} : {body: JSON.stringify(body)}),
   });
   const data = await response.json();
