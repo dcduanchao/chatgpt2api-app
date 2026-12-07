@@ -19,6 +19,8 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
+from starlette.middleware.cors import CORSMiddleware
+
 from main import app as upstream_app
 
 if os.environ.get("DSH_ACCOUNT_RECOVERY_WORKER"):
@@ -778,4 +780,12 @@ class ApplyImagePreferences:
         await self.app(scope, single_receive, send)
 
 
-app = RecordApiRequests(ApplyImagePreferences(upstream_app))
+# Apply CORS outside the request wrappers so preflight and error responses
+# are handled consistently. Bearer authentication remains unchanged.
+app = CORSMiddleware(
+    RecordApiRequests(ApplyImagePreferences(upstream_app)),
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+    allow_credentials=False,
+)
