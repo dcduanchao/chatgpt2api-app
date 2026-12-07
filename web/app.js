@@ -1,6 +1,6 @@
 import {React, render} from './react.js';
 import {createChatGPT2APIDashboard, readDashboardTheme, applyDashboardTheme} from './dashboard.js';
-import {api, takeLoginToken} from './session.js';
+import {api, takeLoginToken, setManagementToken, managementHeaders} from './session.js';
 
 applyDashboardTheme(readDashboardTheme());
 let initialToken = takeLoginToken(window.location, window.history);
@@ -22,6 +22,7 @@ function App() {
   const authGuard = React.useRef({live: true, revision: 0});
   const panel = React.useMemo(() => createChatGPT2APIDashboard(React, '', {
     standalone: true,
+    managementHeaders,
     baseUrl: runtime?.baseUrl || runtime?.apiBaseUrl?.replace(/\/v1\/?$/, ''),
   }), [authenticated, runtime?.baseUrl, runtime?.apiBaseUrl]);
 
@@ -31,12 +32,13 @@ function App() {
     const current = () => guard.live && revision === guard.revision;
     setBusy(true); setMessage('');
     try {
+      if (value) setManagementToken(value);
       const result = value
         ? await api('/api/session', {method: 'POST', body: {token: value}})
         : await api('/api/session');
       if (current()) { setToken(''); setAuthenticated(result.authenticated === true); }
     } catch (error) {
-      if (current()) { setAuthenticated(false); setRuntime(null); setMessage(error.message); }
+      if (current()) { setManagementToken(''); setAuthenticated(false); setRuntime(null); setMessage(error.message); }
     } finally {
       if (current()) setBusy(false);
     }
@@ -88,6 +90,7 @@ function App() {
     setBusy(true);
     try {
       await api('/api/logout', {method: 'POST', body: {}});
+      setManagementToken('');
       // Clear the panel's in-memory account drafts and keys on logout.
       window.location.reload();
     } catch (error) { setRuntimeError(error.message); setBusy(false); }
