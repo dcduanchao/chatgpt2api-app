@@ -23,7 +23,7 @@ function App() {
   const panel = React.useMemo(() => createChatGPT2APIDashboard(React, '', {
     standalone: true,
     managementHeaders,
-    baseUrl: runtime?.baseUrl || runtime?.apiBaseUrl?.replace(/\/v1\/?$/, ''),
+    baseUrl: runtime?.apiBaseUrl?.replace(/\/v1\/?$/, '') || runtime?.baseUrl,
   }), [authenticated, runtime?.baseUrl, runtime?.apiBaseUrl]);
 
   const authenticateSession = React.useCallback(async value => {
