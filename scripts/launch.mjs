@@ -16,6 +16,12 @@ export async function launch() {
   if (!supportsNodeVersion(process.versions.node)) {
     throw new Error(`当前 Node.js 为 ${process.versions.node}，请安装 Node.js 20.11 或更高版本后重试：https://nodejs.org/`);
   }
+  // Load local configuration without overriding explicitly exported variables.
+  try {
+    process.loadEnvFile(path.join(projectRoot, '.env'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
   // Validate arguments before building. Help never starts or downloads anything.
   const {parseOptions, main} = await import('./start.mjs');
   const config = parseOptions();
