@@ -624,7 +624,7 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
       const controller=new AbortController(),t=setTimeout(()=>controller.abort(),timeoutMs);
       try{
         const res=await fetch('/api/chatgpt2api-native/manage',{
-          method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+          method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',...(standalone ? options.managementHeaders?.() : {})},
           body:JSON.stringify({path,method,body}),signal:controller.signal
         });
         return parseJsonResponse(res,await res.text());
