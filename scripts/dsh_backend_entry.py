@@ -865,8 +865,148 @@ class PublicImageUrls:
         await self.app(scope, receive, rewrite_send)
 
 
+class AsyncImageTasks:
+    """Bounded, per-identity asynchronous JSON image generation on the same API."""
+    def __init__(self, app):
+        self.app = app
+        self.records = {}
+        self.jobs = set()
+        self.slots = asyncio.Semaphore(2)
+
+    def prune(self):
+        now = datetime.now(timezone.utc).timestamp()
+        for key, record in list(self.records.items()):
+            if record.get("finished_at", now) + 86400 < now:
+                del self.records[key]
+
+    async def run(self, record, scope, payload):
+        try:
+            async with self.slots:
+                record.update(status="running", started_at=int(datetime.now(timezone.utc).timestamp()))
+                handed = False
+                disconnected = asyncio.Event()
+                chunks = []
+                size = 0
+                status = 500
+
+                async def receive():
+                    nonlocal handed
+                    if not handed:
+                        handed = True
+                        return {"type": "http.request", "body": payload, "more_body": False}
+                    await disconnected.wait()
+                    return {"type": "http.disconnect"}
+
+                async def send(message):
+                    nonlocal status, size
+                    if message["type"] == "http.response.start":
+                        status = message["status"]
+                    elif message["type"] == "http.response.body":
+                        chunk = message.get("body", b"")
+                        size += len(chunk)
+                        if size > 48 * 1024 * 1024:
+                            raise ValueError("response too large")
+                        chunks.append(chunk)
+
+                await self.app(scope, receive, send)
+                result = json.loads(b"".join(chunks))
+                if 200 <= status < 300 and isinstance(result, dict) and isinstance(result.get("data"), list):
+                    # Keep the response URL-only; never retain large base64 results.
+                    if any(not isinstance(item, dict) or not isinstance(item.get("url"), str) for item in result["data"]):
+                        raise ValueError("image URL missing")
+                    record.update(status="succeeded", data=[{k: item[k] for k in ("url", "revised_prompt") if k in item} for item in result["data"]])
+                else:
+                    record.update(status="failed", error={"message": f"Image generation failed (HTTP {status}); check server logs.", "type": "image_generation_error", "http_status": status})
+        except asyncio.CancelledError:
+            record.update(status="failed", error={"message": "Backend stopped", "type": "interrupted"})
+            raise
+        except Exception:
+            record.update(status="failed", error={"message": "Image generation failed; check server logs.", "type": "image_generation_error"})
+        finally:
+            record["finished_at"] = int(datetime.now(timezone.utc).timestamp())
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        prefix = "/v1/images/tasks"
+        if scope.get("type") != "http" or (path != prefix and not path.startswith(prefix + "/")):
+            return await self.app(scope, receive, send)
+        from api.support import require_identity
+        from fastapi import HTTPException
+        from starlette.responses import JSONResponse
+
+        async def reply(value, status=200):
+            await JSONResponse(value, status_code=status, headers={"Cache-Control": "no-store"})(scope, receive, send)
+
+        headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        authorization = headers.get(b"authorization", b"").decode("latin1")
+        try:
+            identity = require_identity(authorization)
+        except HTTPException as error:
+            return await reply({"error": {"message": "Invalid API key", "type": "authentication_error"}}, error.status_code)
+        owner = str(identity.get("id") or "")
+        if not owner:
+            return await reply({"error": {"message": "Invalid identity"}}, 403)
+        self.prune()
+        method = scope.get("method")
+        if path == prefix and method == "POST":
+            if sum(r["status"] in ("queued", "running") for r in self.records.values()) >= 16 or len(self.records) >= 1024:
+                return await reply({"error": {"message": "Task queue full; retry later"}}, 429)
+            if sum(r["owner"] == owner and r["status"] in ("queued", "running") for r in self.records.values()) >= 4:
+                return await reply({"error": {"message": "Too many active tasks"}}, 429)
+            if headers.get(b"content-type", b"").split(b";")[0].strip().lower() != b"application/json":
+                return await reply({"error": {"message": "Expected application/json"}}, 415)
+            body = bytearray()
+            while True:
+                message = await receive()
+                if message["type"] != "http.request":
+                    return
+                body.extend(message.get("body", b""))
+                if len(body) > 1024 * 1024:
+                    return await reply({"error": {"message": "Request too large"}}, 413)
+                if not message.get("more_body", False):
+                    break
+            try:
+                fields = json.loads(body)
+                if not isinstance(fields, dict) or not isinstance(fields.get("prompt"), str) or not fields["prompt"].strip():
+                    raise ValueError()
+                if fields.get("response_format", "url") != "url" or fields.get("stream") or fields.get("images"):
+                    raise ValueError()
+                n = fields.get("n", 1)
+                if type(n) is not int or not 1 <= n <= 4:
+                    raise ValueError()
+            except (ValueError, TypeError):
+                return await reply({"error": {"message": "Expected prompt, n=1..4, response_format=url and non-streaming generation"}}, 400)
+            # Recheck capacity after awaiting the request body.
+            if len(self.records) >= 1024 or sum(r["status"] in ("queued", "running") for r in self.records.values()) >= 16 or sum(r["owner"] == owner and r["status"] in ("queued", "running") for r in self.records.values()) >= 4:
+                return await reply({"error": {"message": "Task queue full; retry later"}}, 429)
+            fields["response_format"] = "url"
+            fields["stream"] = False
+            payload = json.dumps(fields, ensure_ascii=False).encode("utf-8")
+            task_id = "imgtask_" + uuid4().hex
+            record = {"id": task_id, "object": "image.task", "owner": owner, "status": "queued", "created_at": int(datetime.now(timezone.utc).timestamp()), "poll_url": prefix + "/" + task_id}
+            self.records[task_id] = record
+            target = "/v1/images/generations"
+            job_scope = dict(scope, path=target, raw_path=target.encode(), query_string=b"", headers=[(k, v) for k, v in scope.get("headers", []) if k.lower() != b"content-length"] + [(b"content-length", str(len(payload)).encode())])
+            job = asyncio.create_task(self.run(record, job_scope, payload))
+            self.jobs.add(job)
+            job.add_done_callback(self.jobs.discard)
+            return await reply({k: v for k, v in record.items() if k != "owner"}, 202)
+        if path.startswith(prefix + "/"):
+            record = self.records.get(path[len(prefix)+1:])
+            if not record or record["owner"] != owner:
+                return await reply({"error": {"message": "Task not found"}}, 404)
+            if method == "GET":
+                return await reply({k: v for k, v in record.items() if k != "owner"})
+            if method == "DELETE":
+                if record["status"] in ("queued", "running"):
+                    return await reply({"error": {"message": "Task still active"}}, 409)
+                del self.records[record["id"]]
+                return await reply({"ok": True})
+        return await reply({"error": {"message": "Method not allowed"}}, 405)
+
+
 app = CORSMiddleware(
-    PublicImageUrls(RecordApiRequests(ApplyImagePreferences(upstream_app))),
+    AsyncImageTasks(PublicImageUrls(RecordApiRequests(ApplyImagePreferences(upstream_app)))),
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
