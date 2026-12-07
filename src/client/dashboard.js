@@ -270,9 +270,9 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
     const [folderNote,setFolderNote]=usePanelState('folderNote','');
     const [folderInfo,setFolderInfo]=usePanelState('folderInfo',{dir:'',count:0});
     const [gallery,setGallery]=useState({items:[],total:0,page:1,pageCount:1,loading:false,error:''});
-    const [galleryPreview,setGalleryPreview]=useState(null);
+    const [galleryImages,setGalleryImages]=useState({});
     const [galleryBusy,setGalleryBusy]=useState(false);
-    const galleryRevision=useRef(0),previewRevision=useRef(0);
+    const galleryRevision=useRef(0);
     const [frameIndex,setFrameIndex]=useState(0);
     const [userKeys,setUserKeys]=usePanelState('userKeys',[]);
     const [userKeysLoaded,setUserKeysLoaded]=usePanelState('userKeysLoaded',false);
@@ -1010,49 +1010,68 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
     }
     async function loadGallery(page=1){
       const revision=++galleryRevision.current;
+      setGalleryImages({});
       setGallery(x=>({...x,loading:true,error:''}));
       try{
         const data=await upstream('/local/gallery?page='+page,{timeoutMs:15000});
-        if(revision===galleryRevision.current)setGallery({...data,loading:false,error:''});
+        if(revision!==galleryRevision.current)return;
+        setGallery({...data,loading:false,error:''});
+        // Limit concurrent image transfers; discard results from older pages.
+        let index=0;
+        async function worker(){
+          while(revision===galleryRevision.current&&index<data.items.length){
+            const item=data.items[index++];
+            let result;
+            try{
+              const image=await upstream('/local/gallery/file',{method:'POST',body:{id:item.id},timeoutMs:30000});
+              if(!/^image\/(png|jpeg|webp|gif)$/.test(image.mimeType)||!image.b64_json)throw Error('图片内容不可用');
+              result={url:'data:'+image.mimeType+';base64,'+image.b64_json};
+            }catch(e){result={error:shortError(e)}}
+            if(revision===galleryRevision.current)setGalleryImages(x=>({...x,[item.id]:result}));
+          }
+        }
+        await Promise.all([worker(),worker()]);
       }catch(e){if(revision===galleryRevision.current)setGallery(x=>({...x,loading:false,error:shortError(e)}))}
     }
-    async function previewGalleryImage(item){
-      const revision=++previewRevision.current;
-      setGalleryPreview({item,loading:true,url:'',error:''});
-      try{
-        const data=await upstream('/local/gallery/file',{method:'POST',body:{id:item.id},timeoutMs:30000});
-        if(!/^image\/(png|jpeg|webp|gif)$/.test(data.mimeType)||!data.b64_json)throw Error('图片内容不可用');
-        if(revision===previewRevision.current)setGalleryPreview({item,loading:false,url:'data:'+data.mimeType+';base64,'+data.b64_json,error:''});
-      }catch(e){if(revision===previewRevision.current)setGalleryPreview({item,loading:false,url:'',error:shortError(e)})}
-    }
-    function closeGalleryPreview(){++previewRevision.current;setGalleryPreview(null)}
     async function deleteGalleryImage(item){
-      if(galleryBusy||!globalThis.confirm('确定永久删除图片 '+item.name+'？此操作不可撤销。'))return;
+      if(galleryBusy||!globalThis.confirm('确定永久删除这张图片？此操作不可撤销。'))return;
       setGalleryBusy(true);
       try{
         await upstream('/local/gallery/file',{method:'DELETE',body:{id:item.id}});
-        if(galleryPreview?.item.id===item.id)closeGalleryPreview();
-        await loadGallery(gallery.page);
+        void loadGallery(gallery.page);
         void loadImagesFolder();
       }catch(e){setGallery(x=>({...x,error:'删除失败：'+shortError(e)}))}
       finally{setGalleryBusy(false)}
     }
+    async function deleteAllGalleryImages(){
+      if(galleryBusy||gallery.loading||!gallery.total)return;
+      if(!globalThis.confirm('确定永久删除全部历史图片（当前共 '+gallery.total+' 张，包含所有分页）？此操作不可撤销。'))return;
+      setGalleryBusy(true);
+      try{
+        const result=await upstream('/local/gallery',{method:'DELETE',body:{confirm:true},timeoutMs:60000});
+        await loadGallery(1);
+        void loadImagesFolder();
+        if(result.failed)setGallery(x=>({...x,error:'已删除 '+result.deleted+' 张，'+result.failed+' 张删除失败。'}));
+      }catch(e){setGallery(x=>({...x,error:'删除失败：'+shortError(e)}))}
+      finally{setGalleryBusy(false)}
+    }
     function renderGallery(){
-      return h('section',{style:{marginTop:16}},
-        h('div',{className:'c2a-formrow'},h('strong',null,'历史图片 · '+gallery.total+' 张'),h(Btn,{onClick:()=>loadGallery(gallery.page),disabled:gallery.loading||galleryBusy},'刷新图片')),
+      return h('section',{style:{marginTop:20}},
+        h('div',{className:'c2a-formrow',style:{justifyContent:'space-between',flexWrap:'wrap'}},
+          h('strong',null,'历史图片 · '+gallery.total+' 张'),
+          h('div',{className:'c2a-formrow'},h(Btn,{onClick:()=>loadGallery(gallery.page),disabled:gallery.loading||galleryBusy},'刷新'),h(Btn,{danger:true,onClick:deleteAllGalleryImages,disabled:gallery.loading||galleryBusy||!gallery.total},'一键删除全部'))),
         gallery.error?h('p',{className:'c2a-alert',role:'alert'},gallery.error):null,
-        gallery.items.length?h('div',{style:{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(190px,1fr))',gap:10,marginTop:10}},...gallery.items.map(item=>h('div',{key:item.id,style:{border:'1px solid currentColor',borderRadius:8,padding:10,minWidth:0}},
-          h('div',{title:item.relative,style:{overflowWrap:'anywhere',fontSize:12}},item.name),
-          h('p',{className:'c2a-help'},new Date(item.modifiedAt).toLocaleString()+' · '+Math.ceil(item.size/1024)+' KB'),
-          h('div',{className:'c2a-formrow'},h(Btn,{onClick:()=>previewGalleryImage(item),disabled:galleryBusy},'预览'),h(Btn,{danger:true,disabled:galleryBusy,onClick:()=>deleteGalleryImage(item)},'删除'))
-        ))):h('p',{className:'c2a-help'},gallery.loading?'正在加载历史图片…':'暂无历史图片'),
-        h('div',{className:'c2a-formrow'},h(Btn,{disabled:gallery.loading||galleryBusy||gallery.page<=1,onClick:()=>loadGallery(gallery.page-1)},'上一页'),h('span',null,gallery.page+' / '+gallery.pageCount),h(Btn,{disabled:gallery.loading||galleryBusy||gallery.page>=gallery.pageCount,onClick:()=>loadGallery(gallery.page+1)},'下一页')),
-        galleryPreview?h('div',{className:'c2a-result',style:{marginTop:12}},
-          h('div',{className:'c2a-formrow'},h('strong',{style:{overflowWrap:'anywhere'}},galleryPreview.item.name),h(Btn,{onClick:closeGalleryPreview},'关闭预览')),
-          galleryPreview.loading?h('p',null,'正在读取图片…'):null,
-          galleryPreview.error?h('p',{className:'c2a-alert'},galleryPreview.error):null,
-          galleryPreview.url?h(React.Fragment,null,h('img',{src:galleryPreview.url,alt:galleryPreview.item.name,style:{maxWidth:'100%',maxHeight:'70vh',objectFit:'contain'}}),h('a',{className:'c2a-download',href:galleryPreview.url,download:galleryPreview.item.name},'下载原图')):null
-        ):null
+        gallery.items.length?h('div',{style:{display:'grid',gridTemplateColumns:'repeat(2,minmax(0,1fr))',gap:12,marginTop:12}},...gallery.items.map(item=>{
+          const image=galleryImages[item.id];
+          return h('article',{key:item.id,style:{borderRadius:10,overflow:'hidden',background:'rgba(127,127,127,.07)',minWidth:0}},
+            h('div',{style:{aspectRatio:'1 / 1',display:'flex',alignItems:'center',justifyContent:'center',background:'rgba(127,127,127,.05)'}},
+              image?.url?h('img',{src:image.url,alt:item.name,title:item.name,style:{width:'100%',height:'100%',objectFit:'contain',display:'block'}}):h('span',{className:'c2a-help',style:{padding:12}},image?.error||'正在加载图片…')),
+            h('div',{style:{padding:10}},
+              h('p',{className:'c2a-help',style:{margin:'0 0 8px',fontSize:11}},new Date(item.modifiedAt).toLocaleString()+' · '+Math.ceil(item.size/1024)+' KB'),
+              h('div',{className:'c2a-formrow',style:{justifyContent:'space-between',margin:0}},image?.url?h('a',{className:'c2a-download',href:image.url,download:item.name},'下载'):null,h(Btn,{danger:true,disabled:galleryBusy,onClick:()=>deleteGalleryImage(item)},'删除'))
+            ));
+        })):h('p',{className:'c2a-help'},gallery.loading?'正在加载历史图片…':'暂无历史图片'),
+        gallery.pageCount>1?h('div',{className:'c2a-formrow',style:{justifyContent:'center',marginTop:12}},h(Btn,{disabled:gallery.loading||galleryBusy||gallery.page<=1,onClick:()=>loadGallery(gallery.page-1)},'上一页'),h('span',null,gallery.page+' / '+gallery.pageCount),h(Btn,{disabled:gallery.loading||galleryBusy||gallery.page>=gallery.pageCount,onClick:()=>loadGallery(gallery.page+1)},'下一页')):null
       )
     }
     async function loadImagesFolder(){
