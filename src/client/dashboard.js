@@ -616,7 +616,7 @@ function createChatGPT2APIDashboard(React, STYLES, options = {}) {
       const load=async()=>{
         try{
           const result=await upstream('/health?format=json',{timeoutMs:9000});
-          if(alive){setHealth({loading:false,data:result,error:'',updatedAt:Date.now()});setBaseUrl(result?.baseUrl||DEFAULT_URL)}
+          if(alive){setHealth({loading:false,data:result,error:'',updatedAt:Date.now()});setBaseUrl((standalone && options.baseUrl) || result?.baseUrl || DEFAULT_URL)}
         }catch(e){if(alive)setHealth(x=>({...x,loading:false,error:shortError(e)}))}
       };
       load();const timer=setInterval(load,15000);
